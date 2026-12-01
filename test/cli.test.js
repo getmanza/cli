@@ -2252,6 +2252,55 @@ test("listen stops renewing when a renewed session is refused again with nothing
   }
 });
 
+test("listen prints only the create's error when a revoked key's reconnect is refused", async () => {
+  const configHome = await tempConfigHome();
+  const revoked = { error: { type: "authentication_error", message: "Invalid API key" } };
+  const api = await createListenApi(
+    ({ connection, res }) => {
+      if (connection === 1) {
+        sseOpen(res);
+        sseWebhook(res, "1-0", LISTEN_FRAME_1);
+        res.end();
+      } else {
+        sendStreamForbidden(res);
+      }
+    },
+    {
+      createStatus: (create) => (create === 1 ? 201 : 401),
+      createBody: revoked,
+      deleteStatus: 401,
+      deleteBody: revoked,
+    },
+  );
+
+  try {
+    const result = await startCli(
+      [...listenApi(api), "listen", "--forward-to", "http://127.0.0.1:1/hooks"],
+      { configHome },
+    ).exited;
+
+    assert.equal(result.code, 1);
+    assert.deepEqual(
+      api.requests.map((r) => [r.method, r.url]),
+      [
+        ["POST", "/api/webhook_listeners"],
+        ["GET", "/api/webhook_listeners/stream?name=wl_1"],
+        ["GET", "/api/webhook_listeners/stream?name=wl_1"],
+        ["DELETE", "/api/webhook_listeners/wl_1"],
+        ["POST", "/api/webhook_listeners"],
+      ],
+    );
+    assert.doesNotMatch(result.stderr, /Could not close listen session/);
+    assert.deepEqual(JSON.parse(result.stderr.trimEnd().split("\n").at(-1)), {
+      ...revoked,
+      status: 401,
+    });
+  } finally {
+    await api.close();
+    await rm(configHome, { recursive: true, force: true });
+  }
+});
+
 test("listen does not renew a session whose first connect is refused with a 403", async () => {
   const configHome = await tempConfigHome();
   const api = await createListenApi(({ res }) => sendStreamForbidden(res));
@@ -2991,11 +3040,14 @@ async function createListenApi(
     expiresAt = () => "2099-01-01T00:00:00Z",
     date,
     streamURL = (session) => `/api/webhook_listeners/stream?name=wl_${session}`,
+    deleteStatus = 204,
+    deleteBody,
   } = {},
 ) {
   const requests = [];
   const streams = [];
   let sessions = 0;
+  let creates = 0;
   const server = await createServer(async (req, res) => {
     const body = await readRequestBody(req);
     requests.push({
@@ -3005,8 +3057,10 @@ async function createListenApi(
       lastEventId: req.headers["last-event-id"] ?? null,
     });
     if (req.method === "POST" && req.url === "/api/webhook_listeners") {
-      if (createStatus !== 201) {
-        sendJSON(res, createBody, createStatus);
+      creates += 1;
+      const status = typeof createStatus === "function" ? createStatus(creates) : createStatus;
+      if (status !== 201) {
+        sendJSON(res, createBody, status);
         return;
       }
       sessions += 1;
@@ -3027,6 +3081,10 @@ async function createListenApi(
       return;
     }
     if (req.method === "DELETE") {
+      if (deleteStatus !== 204) {
+        sendJSON(res, deleteBody, deleteStatus);
+        return;
+      }
       res.writeHead(204);
       res.end();
       return;
