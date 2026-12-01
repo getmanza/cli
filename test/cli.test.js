@@ -381,6 +381,32 @@ test("API errors include response status and body", async () => {
   }
 });
 
+test("an entity_restricted 403 prints the API's error unchanged", async () => {
+  const configHome = await tempConfigHome();
+  const server = await createServer((_req, res) => {
+    res.setHeader("X-Request-Id", "req_789");
+    sendJSON(res, { error: { message: "Entity is restricted", type: "entity_restricted" } }, 403);
+  });
+
+  try {
+    const result = await runCli(
+      ["--api-key", "sk_live_test", "--base-url", server.baseURL, "invoices", "list"],
+      { configHome, reject: false },
+    );
+
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.deepEqual(JSON.parse(result.stderr), {
+      error: { message: "Entity is restricted", type: "entity_restricted" },
+      status: 403,
+      request_id: "req_789",
+    });
+  } finally {
+    await server.close();
+    await rm(configHome, { recursive: true, force: true });
+  }
+});
+
 test("a plan limit error prints its kind, current and max", async () => {
   const configHome = await tempConfigHome();
   let status = 422;
@@ -2129,6 +2155,246 @@ test("listen stops renewing when a renewed session is not found again with nothi
   }
 });
 
+// The API refuses every stream connect with pgbus's 403 text/plain, a
+// reconnect to an expired or closed session included.
+function sendStreamForbidden(res) {
+  res.writeHead(403, { "Content-Type": "text/plain" });
+  res.end("pgbus: forbidden");
+}
+
+test("listen renews a session whose reconnect is refused with a 403", async () => {
+  const configHome = await tempConfigHome();
+  const capture = await createCapture();
+  const api = await createListenApi(({ name, connection, res }) => {
+    if (name === "wl_1" && connection === 1) {
+      sseOpen(res);
+      sseWebhook(res, "1-0", LISTEN_FRAME_1);
+      res.end();
+    } else if (name === "wl_1") {
+      sendStreamForbidden(res);
+    } else {
+      sseOpen(res);
+      sseWebhook(res, "1-0", LISTEN_FRAME_2);
+      sseClosed(res);
+    }
+  });
+
+  try {
+    const result = await startCli(
+      [...listenApi(api), "listen", "--forward-to", `${capture.baseURL}/hooks`],
+      { configHome },
+    ).exited;
+
+    assert.equal(result.code, 1);
+    assert.deepEqual(
+      api.requests.map((r) => [r.method, r.url, r.lastEventId]),
+      [
+        ["POST", "/api/webhook_listeners", null],
+        ["GET", "/api/webhook_listeners/stream?name=wl_1", null],
+        ["GET", "/api/webhook_listeners/stream?name=wl_1", "1-0"],
+        // A 403 may also leave the session open (a connect limit): close it.
+        ["DELETE", "/api/webhook_listeners/wl_1", null],
+        ["POST", "/api/webhook_listeners", null],
+        ["GET", "/api/webhook_listeners/stream?name=wl_2", null],
+      ],
+    );
+    assert.deepEqual(
+      capture.hits.map((hit) => hit.body),
+      [LISTEN_BODY_1, LISTEN_BODY_2],
+    );
+    assert.equal((result.stderr.match(/Session renewed\n/g) || []).length, 1);
+  } finally {
+    await api.close();
+    await capture.close();
+    await rm(configHome, { recursive: true, force: true });
+  }
+});
+
+test("listen stops renewing when a renewed session is refused again with nothing forwarded", async () => {
+  const configHome = await tempConfigHome();
+  const api = await createListenApi(({ connection, res }) => {
+    if (connection === 1) {
+      sseOpen(res);
+      res.end();
+    } else {
+      sendStreamForbidden(res);
+    }
+  });
+
+  try {
+    const result = await startCli(
+      [...listenApi(api), "listen", "--forward-to", "http://127.0.0.1:1/hooks"],
+      { configHome },
+    ).exited;
+
+    assert.equal(result.code, 1);
+    assert.deepEqual(
+      api.requests.map((r) => [r.method, r.url]),
+      [
+        ["POST", "/api/webhook_listeners"],
+        ["GET", "/api/webhook_listeners/stream?name=wl_1"],
+        ["GET", "/api/webhook_listeners/stream?name=wl_1"],
+        ["DELETE", "/api/webhook_listeners/wl_1"],
+        ["POST", "/api/webhook_listeners"],
+        ["GET", "/api/webhook_listeners/stream?name=wl_2"],
+        ["GET", "/api/webhook_listeners/stream?name=wl_2"],
+        ["DELETE", "/api/webhook_listeners/wl_2"],
+      ],
+    );
+    assert.equal((result.stderr.match(/Session renewed\n/g) || []).length, 1);
+    assert.deepEqual(JSON.parse(result.stderr.trimEnd().split("\n").at(-1)), {
+      error: { message: "Forbidden", type: null, param: null },
+      status: 403,
+    });
+  } finally {
+    await api.close();
+    await rm(configHome, { recursive: true, force: true });
+  }
+});
+
+test("listen prints only the create's error when a revoked key's reconnect is refused", async () => {
+  const configHome = await tempConfigHome();
+  const revoked = { error: { type: "authentication_error", message: "Invalid API key" } };
+  const api = await createListenApi(
+    ({ connection, res }) => {
+      if (connection === 1) {
+        sseOpen(res);
+        sseWebhook(res, "1-0", LISTEN_FRAME_1);
+        res.end();
+      } else {
+        sendStreamForbidden(res);
+      }
+    },
+    {
+      createStatus: (create) => (create === 1 ? 201 : 401),
+      createBody: revoked,
+      deleteStatus: 401,
+      deleteBody: revoked,
+    },
+  );
+
+  try {
+    const result = await startCli(
+      [...listenApi(api), "listen", "--forward-to", "http://127.0.0.1:1/hooks"],
+      { configHome },
+    ).exited;
+
+    assert.equal(result.code, 1);
+    assert.deepEqual(
+      api.requests.map((r) => [r.method, r.url]),
+      [
+        ["POST", "/api/webhook_listeners"],
+        ["GET", "/api/webhook_listeners/stream?name=wl_1"],
+        ["GET", "/api/webhook_listeners/stream?name=wl_1"],
+        ["DELETE", "/api/webhook_listeners/wl_1"],
+        ["POST", "/api/webhook_listeners"],
+      ],
+    );
+    assert.doesNotMatch(result.stderr, /Could not close listen session/);
+    const errorLines = result.stderr.split("\n").filter((line) => line.startsWith("{"));
+    assert.equal(errorLines.length, 1);
+    assert.deepEqual(JSON.parse(errorLines[0]), { ...revoked, status: 401 });
+  } finally {
+    await api.close();
+    await rm(configHome, { recursive: true, force: true });
+  }
+});
+
+test("listen does not renew a session whose first connect is refused with a 403", async () => {
+  const configHome = await tempConfigHome();
+  const api = await createListenApi(({ res }) => sendStreamForbidden(res));
+
+  try {
+    const result = await startCli(
+      [...listenApi(api), "listen", "--forward-to", "http://127.0.0.1:1/hooks"],
+      { configHome },
+    ).exited;
+
+    assert.equal(result.code, 1);
+    assert.deepEqual(
+      api.requests.map((r) => [r.method, r.url]),
+      [
+        ["POST", "/api/webhook_listeners"],
+        ["GET", "/api/webhook_listeners/stream?name=wl_1"],
+        ["DELETE", "/api/webhook_listeners/wl_1"],
+      ],
+    );
+    assert.doesNotMatch(result.stderr, /Session renewed/);
+  } finally {
+    await api.close();
+    await rm(configHome, { recursive: true, force: true });
+  }
+});
+
+test("listen reads an absolute stream_url on another host from --base-url only", async () => {
+  const configHome = await tempConfigHome();
+  const capture = await createCapture();
+  const elsewhere = [];
+  const foreign = await createServer((req, res) => {
+    elsewhere.push({ url: req.url, authorization: req.headers.authorization ?? null });
+    res.writeHead(500);
+    res.end();
+  });
+  const api = await createListenApi(
+    ({ res }) => {
+      sseOpen(res);
+      sseWebhook(res, "1-0", LISTEN_FRAME_1);
+      sseClosed(res);
+    },
+    {
+      streamURL: (session) =>
+        `${foreign.baseURL.replace("http://", "http://user:pw@")}/api/webhook_listeners/stream?name=wl_${session}#frag`,
+    },
+  );
+
+  try {
+    const result = await startCli(
+      [...listenApi(api), "listen", "--forward-to", `${capture.baseURL}/hooks`],
+      { configHome },
+    ).exited;
+
+    assert.equal(result.code, 1);
+    assert.deepEqual(elsewhere, []);
+    assert.deepEqual(
+      api.requests.map((r) => [r.method, r.url]),
+      [
+        ["POST", "/api/webhook_listeners"],
+        ["GET", "/api/webhook_listeners/stream?name=wl_1"],
+      ],
+    );
+    assert.deepEqual(
+      capture.hits.map((hit) => hit.body),
+      [LISTEN_BODY_1],
+    );
+  } finally {
+    await api.close();
+    await foreign.close();
+    await capture.close();
+    await rm(configHome, { recursive: true, force: true });
+  }
+});
+
+test("listen --authorizer prints an entity_restricted 403 without the authorizer hint", async () => {
+  const configHome = await tempConfigHome();
+  const restricted = { error: { message: "Entity is restricted", type: "entity_restricted" } };
+  const api = await createListenApi(() => {}, { createStatus: 403, createBody: restricted });
+
+  try {
+    const result = await runCli(
+      [...listenApi(api), "listen", "--authorizer", "--forward-to", "http://127.0.0.1:1/hooks"],
+      { configHome, reject: false },
+    );
+
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.deepEqual(JSON.parse(result.stderr), { ...restricted, status: 403 });
+    assert.doesNotMatch(result.stderr, /transfers:authorize/);
+  } finally {
+    await api.close();
+    await rm(configHome, { recursive: true, force: true });
+  }
+});
+
 test("listen hides the stream token when the stream connection fails", async () => {
   const configHome = await tempConfigHome();
   const api = await createListenApi(({ res }) => {
@@ -2262,7 +2528,7 @@ test("listen help lists the command", async () => {
 
   try {
     const listen = await runCli(["listen", "--help"], { configHome });
-    assert.match(listen.stdout, /Manza CLI - listen/);
+    assert.match(listen.stdout, /Manza CLI - listen \(beta\)/);
     assert.match(
       listen.stdout,
       /manza listen --forward-to <url> \[--events type,type\] \[--authorizer\]/,
@@ -2767,11 +3033,20 @@ function listenApi(api) {
 // counts that session's connects from 1.
 async function createListenApi(
   onStream,
-  { createStatus = 201, createBody, expiresAt = () => "2099-01-01T00:00:00Z", date } = {},
+  {
+    createStatus = 201,
+    createBody,
+    expiresAt = () => "2099-01-01T00:00:00Z",
+    date,
+    streamURL = (session) => `/api/webhook_listeners/stream?name=wl_${session}`,
+    deleteStatus = 204,
+    deleteBody,
+  } = {},
 ) {
   const requests = [];
   const streams = [];
   let sessions = 0;
+  let creates = 0;
   const server = await createServer(async (req, res) => {
     const body = await readRequestBody(req);
     requests.push({
@@ -2781,8 +3056,10 @@ async function createListenApi(
       lastEventId: req.headers["last-event-id"] ?? null,
     });
     if (req.method === "POST" && req.url === "/api/webhook_listeners") {
-      if (createStatus !== 201) {
-        sendJSON(res, createBody, createStatus);
+      creates += 1;
+      const status = typeof createStatus === "function" ? createStatus(creates) : createStatus;
+      if (status !== 201) {
+        sendJSON(res, createBody, status);
         return;
       }
       sessions += 1;
@@ -2795,7 +3072,7 @@ async function createListenApi(
           events: params.events,
           authorizer: params.authorizer,
           expires_at: expiresAt(sessions),
-          stream_url: `/api/webhook_listeners/stream?name=wl_${sessions}`,
+          stream_url: streamURL(sessions),
           signing_secret: LISTEN_SECRET,
         },
         201,
@@ -2803,6 +3080,10 @@ async function createListenApi(
       return;
     }
     if (req.method === "DELETE") {
+      if (deleteStatus !== 204) {
+        sendJSON(res, deleteBody, deleteStatus);
+        return;
+      }
       res.writeHead(204);
       res.end();
       return;

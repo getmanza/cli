@@ -30,10 +30,12 @@ Command-line interface for the Manza API (renamed from zazu in 1.0; the zazu nam
 | `manza transfers create/get/authorize/decline/sign` | Payments (`/api/payments`); `create` and `sign` take `--transfer-method`; `get` adds an `Approval:` line on stderr; `sign` computes the v2 authorization signature locally from `--secret-env` |
 | `manza transfer-authorizer get` | The enrolled transfer authorizer; a status/limits/new-payee/usage/secret-expiry summary on stderr |
 | `manza webhooks verify` | Checks a captured webhook delivery locally (secret from `--secret-env` or `--secret`) (`manza.ConstructWebhookEvent`); prints `valid` or the reason |
-| `manza listen --forward-to <url> [--events …] [--authorizer]`, `listen --print-secret` | Forwards a listen session's webhooks (and with `--authorizer` transfer challenges) to a local server, body byte for byte, signed at forward time with the key's listen secret; log on stderr, `--format json` lines on stdout; ^C deletes the session |
+| `manza listen --forward-to <url> [--events …] [--authorizer]`, `listen --print-secret` | Forwards a listen session's webhooks (and with `--authorizer` transfer challenges) to a local server, body byte for byte, signed at forward time with the key's listen secret; log on stderr, `--format json` lines on stdout; a refused (403) or missing (404) reconnect renews the session, but not again when a renewed session is refused within 10 minutes before forwarding anything; ^C deletes the session. Beta |
 | `manza beneficiaries list/get/create`, `beneficiaries accounts list/create <beneficiary-id>`, `beneficiaries accounts get <beneficiary-id> <account-id>` | Saved recipients + their external bank accounts |
 | `manza payee-trust-requests create/get` | Ask to trust payees for machine-authorized transfers |
 | `manza request <method> <path>` | Escape hatch for raw API calls |
+
+API errors print the API's JSON on stderr with `status` added (`printError`); an `entity_restricted` 403 (`manza.ErrEntityRestricted`) gets the same output with no extra hint, and `listen --authorizer` gives it no scope hint.
 
 Global flags: `--api-key`, `--api-key-stdin`, `--base-url`, `--api-version`, `--timeout-ms`, `--format` (json/pretty/raw), `--output`, `--debug`, `--help`, `--version`, `--quiet`. List flags add `--all`, `--cursor`, `--limit`, `--max-items`.
 
