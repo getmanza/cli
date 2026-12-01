@@ -160,7 +160,7 @@ Morocco production      https://ma.manza.finance
 South Africa production https://za.manza.finance
 ```
 
-An API error prints the API's JSON on stderr, with `status` (and `request_id` when the API sent one) added, and exits 1. A 403 whose `type` is `entity_restricted` means Manza staff have made the entity read-only: every request is refused until they lift it, so retrying does not help. Contact Manza support.
+An API error prints the API's JSON on stderr, with `status` (and `request_id` when the API sent one) added, and exits 1; `--output raw` prints the response body as it came. A 403 whose `type` is `entity_restricted` means Manza staff have made the entity read-only: every request is refused until they lift it, so retrying does not help. Contact Manza support.
 
 ## Examples
 
@@ -309,7 +309,7 @@ Ready! Listening for all events. Your listen signing secret is whsec_… (^C to 
 - The key needs `webhook_listeners:write`. `--authorizer` also forwards transfer-authorization challenges and needs `transfers:authorize` and an IP allowlist. The challenge still goes to your registered authorizer: the first answer wins, and five bad signatures from any answerer suspend the authorizer for everyone using it.
 - A failed POST prints `<-- [500]` or `<-- [ERR] <reason>` and is not retried. Requests time out after 10 s, and redirects are not followed.
 - Log lines go to stderr. `--format json` prints one line per forwarded event on stdout: `{"event_id","event_type","status","duration_ms"}`, with a numeric `status` for any HTTP response (5xx included) and `status: null` plus an `error` when no response came back (connection refused, timeout).
-- ^C closes the session. Sessions last 12 hours; at expiry the CLI opens a new one (`Session renewed`), and an event emitted between the two is not forwarded. A reconnect the API refuses (403) also renews the session once; if the new one is refused too before it forwarded anything, the command ends with the error. Revoking the key or closing the session elsewhere while connected ends the command with exit 1.
+- ^C closes the session. Sessions last 12 hours; at expiry the CLI opens a new one (`Session renewed`), and an event emitted between the two is not forwarded. A reconnect the API refuses (403, or 404 from older servers) also renews the session; if the new one is refused too within 10 minutes and before it forwarded anything, the command ends with the error. Revoking the key or closing the session elsewhere while connected ends the command with exit 1.
 - The stream is always read on your `--base-url` host: only the path and query of the session's `stream_url` are used, so your API key never goes to another host.
 
 ## Commands
