@@ -50,9 +50,9 @@ type listener struct {
 // a shorter (or past) expires_at is ignored rather than renewed in a loop.
 const minSessionLifetime = time.Second
 
-// notFoundWindow: a renewed session found missing again within it, before
-// it forwarded anything, ends the command instead of renewing again.
-const notFoundWindow = 10 * time.Minute
+// refusedWindow: a renewed session refused again within it, before it
+// forwarded anything, ends the command instead of renewing again.
+const refusedWindow = 10 * time.Minute
 
 func listen(args []string, f flags, config *runConfig, jsonLines bool) error {
 	// A boolean flag swallows no value: `--authorizer false` would leave
@@ -166,15 +166,22 @@ func (l *listener) run(session manza.WebhookListener) error {
 		if err == nil {
 			return cliErrorf("%s", listenerClosed)
 		}
-		// An expired session answers the reconnect with not found. One that
-		// never opened its stream is not renewed, and neither is a renewed
-		// one found missing again before it forwarded anything: either
-		// would loop creating sessions.
+		// The API refuses a reconnect to an expired or closed session with a
+		// 403 (a not found from older servers): renew, and the create says
+		// why if the key itself is refused. A 403 may also leave the session
+		// open (the connect limit), so it is closed first; closing a closed
+		// session is a no-op. One that never opened its stream
+		// is not renewed, and neither is a renewed one refused again before
+		// it forwarded anything: either would loop creating sessions.
 		var apiErr *manza.Error
-		notFound := errors.As(err, &apiErr) && apiErr.Kind == manza.KindNotFound
-		looping := renewedAt == l.forwarded && time.Since(renewedTime) < notFoundWindow
-		if notFound && l.s.recorder.streamed && !looping {
+		refused := errors.As(err, &apiErr) && (apiErr.Kind == manza.KindForbidden || apiErr.Kind == manza.KindNotFound)
+		notFound := refused && apiErr.Kind == manza.KindNotFound
+		looping := renewedAt == l.forwarded && time.Since(renewedTime) < refusedWindow
+		if refused && l.s.recorder.streamed && !looping {
 			renewedAt, renewedTime = l.forwarded, time.Now()
+			if !notFound {
+				l.close(session)
+			}
 			if session, err = l.renew(); err != nil {
 				return err
 			}
@@ -321,7 +328,8 @@ func (l *listener) create() (manza.WebhookListener, error) {
 	resp, err := l.s.client.WebhookListeners.Create(ctx, l.params)
 	if err != nil {
 		var apiErr *manza.Error
-		if l.params.Authorizer && errors.As(err, &apiErr) && apiErr.Kind == manza.KindForbidden {
+		// A restricted entity is refused whatever the key holds: no hint.
+		if l.params.Authorizer && errors.As(err, &apiErr) && apiErr.Kind == manza.KindForbidden && !errors.Is(err, manza.ErrEntityRestricted) {
 			printError(l.s.recorder, apiErr, l.s.config.output)
 			return session, cliErrorf("%s", authorizerHint)
 		}
