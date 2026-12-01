@@ -142,7 +142,7 @@ func (l *listener) run(session manza.WebhookListener) error {
 		fmt.Fprintln(os.Stderr, authorizerWarning)
 	}
 
-	renewedAt := -1 // l.forwarded when a not-found last renewed the session
+	renewedAt := -1 // l.forwarded when a refused reconnect last renewed the session
 	var renewedTime time.Time
 	for {
 		l.s.recorder.streamed = false
@@ -180,7 +180,11 @@ func (l *listener) run(session manza.WebhookListener) error {
 		if refused && l.s.recorder.streamed && !looping {
 			renewedAt, renewedTime = l.forwarded, time.Now()
 			if !notFound {
-				l.close(session)
+				// Silently: a refused key fails this too, and the create
+				// below prints why.
+				ctx, cancel := l.requestContext()
+				_, _ = l.s.client.WebhookListeners.Delete(ctx, session.ID)
+				cancel()
 			}
 			if session, err = l.renew(); err != nil {
 				return err
