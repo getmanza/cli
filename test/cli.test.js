@@ -2291,10 +2291,9 @@ test("listen prints only the create's error when a revoked key's reconnect is re
       ],
     );
     assert.doesNotMatch(result.stderr, /Could not close listen session/);
-    assert.deepEqual(JSON.parse(result.stderr.trimEnd().split("\n").at(-1)), {
-      ...revoked,
-      status: 401,
-    });
+    const errorLines = result.stderr.split("\n").filter((line) => line.startsWith("{"));
+    assert.equal(errorLines.length, 1);
+    assert.deepEqual(JSON.parse(errorLines[0]), { ...revoked, status: 401 });
   } finally {
     await api.close();
     await rm(configHome, { recursive: true, force: true });

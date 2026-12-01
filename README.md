@@ -160,7 +160,7 @@ Morocco production      https://ma.manza.finance
 South Africa production https://za.manza.finance
 ```
 
-An API error prints the API's JSON on stderr, with `status` (and `request_id` when the API sent one) added, and exits 1; `--output raw` prints the response body as it came. A 403 whose `type` is `entity_restricted` means Manza staff have made the entity read-only: every request is refused until they lift it, so retrying does not help. Contact Manza support.
+An API error prints the API's JSON on stderr, with `status` (and `request_id` when the API sent one) added, and exits 1; `--output raw` prints the API's body alone, without `status` or `request_id`. A 403 whose `type` is `entity_restricted` means Manza staff have made the entity read-only: every request is refused until they lift it, so retrying does not help. Contact Manza support.
 
 ## Examples
 
